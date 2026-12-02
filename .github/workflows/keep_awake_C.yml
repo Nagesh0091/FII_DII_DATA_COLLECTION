@@ -34,6 +34,7 @@ jobs:
           APP_URL: "https://fii-dii.streamlit.app/"
 
       - name: Wake FII-DII Data Science Application
+        if: always()
         run: python keep_awake_tp_C.py
         env:
           APP_URL: "https://fii-dii-ds.streamlit.app/"
