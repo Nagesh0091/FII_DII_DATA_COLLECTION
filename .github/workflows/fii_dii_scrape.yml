@@ -1,20 +1,19 @@
-
 name: FII DII Daily Scrape
 
 on:
   schedule:
-    # Cron is UTC (IST = UTC + 5:30), Mon-Fri.
-    # Three runs per day.
-    - cron: "0 13 * * 1-5"    # 6:30 PM IST
-    - cron: "30 14 * * 1-5"   # 8:00 PM IST
-    - cron: "0 16 * * 1-5"    # 9:30 PM IST (final run)
+    # GitHub Actions cron uses UTC (IST = UTC + 5:30).
+    # Runs Monday-Friday at 6:30 PM, 8:00 PM and 9:30 PM IST.
+    - cron: "0 13 * * 1-5"
+    - cron: "30 14 * * 1-5"
+    - cron: "0 16 * * 1-5"
 
   workflow_dispatch: {}
 
 permissions:
   contents: write
 
-# Never let two runs push at the same time.
+# Prevent concurrent runs from pushing at the same time.
 concurrency:
   group: fii-dii-scrape
   cancel-in-progress: false
@@ -24,8 +23,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,20 +35,18 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      # -------------------------------
-      # STEP 1: RUN DAILY SCRAPER
-      # -------------------------------
-      - name: Run scraper
+      # STEP 1: Scrape 5paisa only.
+      - name: Run 5paisa scraper
         id: run_scraper
         run: python fii_dii_scraper.py
         continue-on-error: true
 
-      # -------------------------------
-      # STEP 2: SAVE UPDATED CSV
-      # -------------------------------
-      - name: Commit and push if data changed
+      # STEP 2: Commit the CSV and scraper log if changed.
+      - name: Commit and push updated data
         run: |
           git config user.name "fii-dii-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -57,24 +56,28 @@ jobs:
           fi
 
           if git diff --cached --quiet; then
-            echo "No new data - nothing to commit."
+            echo "No CSV changes to commit."
           else
-            git commit -m "Daily FII/DII data update: $(date -u +'%Y-%m-%d')"
+            git commit -m "Daily FII/DII data update: $(TZ=Asia/Kolkata date +'%Y-%m-%d')"
 
-            for i in 1 2 3; do
-              git pull --rebase --autostash && git push && exit 0
-              echo "Push attempt $i failed - retrying in 10s..."
-              sleep 10
+            for attempt in 1 2 3; do
+              if git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                echo "Changes pushed successfully."
+                exit 0
+              fi
+
+              echo "Push attempt ${attempt} failed."
+              if [ "${attempt}" -lt 3 ]; then
+                sleep 10
+              fi
             done
 
             echo "Could not push after 3 attempts."
             exit 1
           fi
 
-      # -------------------------------
-      # STEP 3: KEEP STREAMLIT APPS AWAKE
-      # -------------------------------
-      - name: Keep Streamlit Applications Awake
+      # STEP 3: Keep Streamlit applications awake.
+      - name: Keep Streamlit applications awake
         run: |
           urls=(
             "https://fii-dii.streamlit.app/"
@@ -82,56 +85,50 @@ jobs:
           )
 
           for url in "${urls[@]}"; do
-            echo "Checking application: $url"
+            echo "Checking application: ${url}"
             success=0
 
             for attempt in 1 2 3; do
               status=$(curl -L -sS -o /dev/null \
                 -w "%{http_code}" \
-                --max-time 60 "$url" || true)
+                --max-time 60 "${url}" || true)
 
-              case "$status" in
+              case "${status}" in
                 2??|3??)
-                  echo "Application responded successfully: HTTP $status"
+                  echo "Application responded: HTTP ${status}"
                   success=1
                   break
                   ;;
                 *)
-                  echo "Attempt $attempt failed. HTTP status: ${status:-No response}"
+                  echo "Attempt ${attempt} failed. HTTP: ${status:-no response}"
                   sleep 20
                   ;;
               esac
             done
 
-            if [ "$success" -eq 0 ]; then
-              echo "WARNING: Application did not respond successfully: $url"
+            if [ "${success}" -eq 0 ]; then
+              echo "WARNING: application did not respond successfully: ${url}"
             fi
           done
 
-      # -------------------------------
-      # STEP 4: SAVE SCRAPER LOG IF FAILED
-      # -------------------------------
-      - name: Save log if scraper failed
+      # STEP 4: Upload scraper log if the scraper failed.
+      - name: Upload scraper log on failure
         if: steps.run_scraper.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: scraper-log
           path: scraper.log
           if-no-files-found: warn
+          retention-days: 7
 
-      # -------------------------------
-      # STEP 5: MISSING-DAY VALIDATION
-      # -------------------------------
-      - name: Missing-day check (final run of the day only)
+      # STEP 5: Validate only on the final scheduled run.
+      - name: Check missing trading-day data
         if: github.event_name == 'schedule' && github.event.schedule == '0 16 * * 1-5'
         run: python check_missing.py
 
-      # -------------------------------
-      # STEP 6: REPORT SCRAPER FAILURE
-      # -------------------------------
-      - name: Fail the job if the scraper errored
+      # STEP 6: Ensure a scraper failure makes the workflow fail.
+      - name: Fail job if scraper failed
         if: always() && steps.run_scraper.outcome == 'failure'
         run: |
-          echo "The scraper reported a real error."
-          echo "Download the scraper-log artifact for details."
+          echo "The 5paisa scraper failed. Review the scraper-log artifact."
           exit 1
