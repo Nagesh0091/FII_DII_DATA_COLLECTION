@@ -39,7 +39,7 @@ HEADERS = {
     "Pragma": "no-cache",
 }
 
-DATE_RE = re.compile(r"^\d{2}-[A-Za-z]{3}-\d{4}$")
+DATE_RE = re.compile(r"^\d{1,2}[\s/-][A-Za-z]{3}[\s/-]\d{4}$", re.IGNORECASE)
 CSV_COLUMNS = [
     "Date",
     "FII_Gross_Purchase_Cr",
@@ -121,11 +121,23 @@ def validate_row(nums: List[float]) -> Optional[str]:
     return None
 
 
+def parse_source_date(value: str):
+    """Accept the date formats currently used by 5paisa and its older layout."""
+    value = " ".join(value.strip().split())
+    for fmt in ("%d %b %Y", "%d-%b-%Y", "%d/%b/%Y",
+                "%d %B %Y", "%d-%B-%Y", "%d/%B/%Y"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
 def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
     """
-    Parse the first occurrence of each date in the first HTML table.
-    This preserves the existing assumption that the first occurrence is
-    the Cash-segment row on the 5paisa page.
+    Find the table containing the greatest number of date rows rather than
+    assuming it is always the first table. 5paisa currently renders dates
+    like '02 Dec 2026'; older pages used '02-Dec-2026'.
     """
     soup = BeautifulSoup(html, "lxml")
     tables = soup.find_all("table")
@@ -135,62 +147,83 @@ def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
             "No HTML table found on 5paisa. The page may be blocked or its layout changed."
         )
 
-    rows: List[List[object]] = []
+    candidates = []
+    for table_index, table in enumerate(tables):
+        table_rows = []
+        date_count = 0
+
+        for tr in table.find_all("tr"):
+            cells = [
+                cell.get_text(" ", strip=True)
+                for cell in tr.find_all(["td", "th"])
+            ]
+            if not cells or not parse_source_date(cells[0]):
+                continue
+            date_count += 1
+            table_rows.append(cells)
+
+        if date_count:
+            candidates.append((date_count, table_index, table_rows))
+
+    if not candidates:
+        preview = soup.get_text(" ", strip=True)[:500]
+        raise RuntimeError(
+            "No recognised date rows found in any 5paisa HTML table. "
+            "The page may have changed or the data may be loaded dynamically. "
+            f"Page text preview: {preview}"
+        )
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    date_count, table_index, source_rows = candidates[0]
+    log.info(
+        "Selected 5paisa table index %d with %d date row(s), from %d table(s).",
+        table_index, date_count, len(tables)
+    )
+
+    results: List[List[object]] = []
     seen_dates = set()
     rejected = 0
-    dated_rows_seen = 0
 
-    for tr in tables[0].find_all("tr"):
-        cells = [
-            cell.get_text(" ", strip=True)
-            for cell in tr.find_all(["td", "th"])
-        ]
-        if not cells or not DATE_RE.fullmatch(cells[0]):
+    for cells in source_rows:
+        source_date = parse_source_date(cells[0])
+        if source_date is None:
             continue
 
-        date_text = cells[0]
-        if date_text in seen_dates:
+        iso_date = source_date.isoformat()
+        if iso_date in seen_dates:
             continue
-        seen_dates.add(date_text)
-        dated_rows_seen += 1
+        seen_dates.add(iso_date)
 
         if len(cells) < 7:
-            log.warning("Rejected %s: expected at least 7 columns, got %d: %s",
-                        date_text, len(cells), cells)
+            log.warning(
+                "Rejected %s: expected at least 7 columns, got %d: %s",
+                iso_date, len(cells), cells
+            )
             rejected += 1
             continue
 
         numbers = [clean_number(value) for value in cells[1:7]]
         if any(value is None for value in numbers):
-            log.warning("Rejected %s: unable to parse six numeric fields: %s",
-                        date_text, cells[1:7])
-            rejected += 1
-            continue
-
-        try:
-            iso_date = datetime.strptime(date_text, "%d-%b-%Y").date().isoformat()
-        except ValueError:
-            log.warning("Rejected unrecognised date: %s", date_text)
+            log.warning(
+                "Rejected %s: unable to parse six numeric fields: %s",
+                iso_date, cells[1:7]
+            )
             rejected += 1
             continue
 
         numeric_values = [float(value) for value in numbers]
         problem = validate_row(numeric_values)
         if problem:
-            log.warning("Rejected %s: %s | values=%s",
-                        iso_date, problem, numeric_values)
+            log.warning(
+                "Rejected %s: %s | values=%s",
+                iso_date, problem, numeric_values
+            )
             rejected += 1
             continue
 
-        rows.append([iso_date] + numeric_values)
+        results.append([iso_date] + numeric_values)
 
-    if dated_rows_seen == 0:
-        raise RuntimeError(
-            "No dated rows found in the first 5paisa table. "
-            "The page may have changed, returned incomplete content, or not loaded its data."
-        )
-
-    return rows, rejected
+    return results, rejected
 
 
 def load_existing() -> Dict[str, List[float]]:
