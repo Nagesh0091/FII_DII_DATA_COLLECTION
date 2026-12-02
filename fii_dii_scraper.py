@@ -133,32 +133,39 @@ def parse_source_date(value: str):
     return None
 
 
+
 def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
     """
-    Find the table containing the greatest number of date rows rather than
-    assuming it is always the first table. 5paisa currently renders dates
-    like '02 Dec 2026'; older pages used '02-Dec-2026'.
+    Find the table containing the greatest number of date rows.
+    Validate every row before marking its date as processed.
     """
+
     soup = BeautifulSoup(html, "lxml")
     tables = soup.find_all("table")
 
     if not tables:
         raise RuntimeError(
-            "No HTML table found on 5paisa. The page may be blocked or its layout changed."
+            "No HTML table found on 5paisa. "
+            "The page may be blocked or its layout changed."
         )
 
     candidates = []
+
     for table_index, table in enumerate(tables):
+
         table_rows = []
         date_count = 0
 
         for tr in table.find_all("tr"):
+
             cells = [
                 cell.get_text(" ", strip=True)
                 for cell in tr.find_all(["td", "th"])
             ]
+
             if not cells or not parse_source_date(cells[0]):
                 continue
+
             date_count += 1
             table_rows.append(cells)
 
@@ -166,18 +173,24 @@ def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
             candidates.append((date_count, table_index, table_rows))
 
     if not candidates:
+
         preview = soup.get_text(" ", strip=True)[:500]
+
         raise RuntimeError(
             "No recognised date rows found in any 5paisa HTML table. "
-            "The page may have changed or the data may be loaded dynamically. "
+            "The page may have changed or data may be loaded dynamically. "
             f"Page text preview: {preview}"
         )
 
     candidates.sort(key=lambda item: (-item[0], item[1]))
+
     date_count, table_index, source_rows = candidates[0]
+
     log.info(
         "Selected 5paisa table index %d with %d date row(s), from %d table(s).",
-        table_index, date_count, len(tables)
+        table_index,
+        date_count,
+        len(tables)
     )
 
     results: List[List[object]] = []
@@ -185,46 +198,65 @@ def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
     rejected = 0
 
     for cells in source_rows:
+
         source_date = parse_source_date(cells[0])
+
         if source_date is None:
             continue
 
         iso_date = source_date.isoformat()
+
+        # Ignore only dates that have already been successfully processed
         if iso_date in seen_dates:
             continue
-        seen_dates.add(iso_date)
 
         if len(cells) < 7:
+
             log.warning(
                 "Rejected %s: expected at least 7 columns, got %d: %s",
-                iso_date, len(cells), cells
+                iso_date,
+                len(cells),
+                cells
             )
+
             rejected += 1
             continue
 
         numbers = [clean_number(value) for value in cells[1:7]]
+
         if any(value is None for value in numbers):
+
             log.warning(
                 "Rejected %s: unable to parse six numeric fields: %s",
-                iso_date, cells[1:7]
+                iso_date,
+                cells[1:7]
             )
+
             rejected += 1
             continue
 
         numeric_values = [float(value) for value in numbers]
+
         problem = validate_row(numeric_values)
+
         if problem:
+
             log.warning(
                 "Rejected %s: %s | values=%s",
-                iso_date, problem, numeric_values
+                iso_date,
+                problem,
+                numeric_values
             )
+
             rejected += 1
             continue
+
+        # Mark date only after successful validation
+        seen_dates.add(iso_date)
 
         results.append([iso_date] + numeric_values)
 
     return results, rejected
-
 
 def load_existing() -> Dict[str, List[float]]:
     """Load the existing CSV without discarding historical records."""
