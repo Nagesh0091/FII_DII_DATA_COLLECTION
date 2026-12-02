@@ -21,9 +21,12 @@ jobs:
           pip install playwright
           playwright install --with-deps chromium
 
-      - name: Visit both Streamlit apps
+      - name: Visit first Streamlit app
         run: python keep_awake_tp_C.py
         env:
-          APP_URLS: |
-            https://fii-dii.streamlit.app/
-            https://fii-dii-ds.streamlit.app/
+          APP_URL: "https://fii-dii.streamlit.app/"
+
+      - name: Visit second Streamlit app
+        run: python keep_awake_tp_C.py
+        env:
+          APP_URL: "https://fii-dii-ds.streamlit.app/"
