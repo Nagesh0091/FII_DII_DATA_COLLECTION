@@ -45,7 +45,7 @@ jobs:
         run: python fii_dii_scraper.py
         continue-on-error: true
 
-      # STEP 2: Commit the CSV and scraper log if changed.
+      # STEP 2: Commit the CSV if it changed.
       - name: Commit and push updated data
         run: |
           git config user.name "fii-dii-bot"
@@ -76,42 +76,7 @@ jobs:
             exit 1
           fi
 
-      # STEP 3: Keep Streamlit applications awake.
-      - name: Keep Streamlit applications awake
-        run: |
-          urls=(
-            "https://fii-dii.streamlit.app/"
-            "https://fii-dii-ds.streamlit.app/"
-          )
-
-          for url in "${urls[@]}"; do
-            echo "Checking application: ${url}"
-            success=0
-
-            for attempt in 1 2 3; do
-              status=$(curl -L -sS -o /dev/null \
-                -w "%{http_code}" \
-                --max-time 60 "${url}" || true)
-
-              case "${status}" in
-                2??|3??)
-                  echo "Application responded: HTTP ${status}"
-                  success=1
-                  break
-                  ;;
-                *)
-                  echo "Attempt ${attempt} failed. HTTP: ${status:-no response}"
-                  sleep 20
-                  ;;
-              esac
-            done
-
-            if [ "${success}" -eq 0 ]; then
-              echo "WARNING: application did not respond successfully: ${url}"
-            fi
-          done
-
-      # STEP 4: Upload scraper log if the scraper failed.
+      # STEP 3: Upload scraper log if the scraper failed.
       - name: Upload scraper log on failure
         if: steps.run_scraper.outcome == 'failure'
         uses: actions/upload-artifact@v4
@@ -121,12 +86,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # STEP 5: Validate only on the final scheduled run.
+      # STEP 4: Validate only on the final scheduled run.
       - name: Check missing trading-day data
         if: github.event_name == 'schedule' && github.event.schedule == '0 16 * * 1-5'
         run: python check_missing.py
 
-      # STEP 6: Ensure a scraper failure makes the workflow fail.
+      # STEP 5: Ensure a scraper failure makes the workflow fail.
       - name: Fail job if scraper failed
         if: always() && steps.run_scraper.outcome == 'failure'
         run: |
