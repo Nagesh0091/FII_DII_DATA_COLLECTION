@@ -1,32 +1,39 @@
-name: Keep Streamlit app awake
+
+name: Keep Streamlit Apps Awake
 
 on:
   schedule:
-    - cron: "0 */8 * * *" 
-  workflow_dispatch:            # lets you also run it by hand from the Actions tab
+    - cron: "0 */8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 15
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install browser
+      - name: Install Playwright and Chromium
         run: |
           pip install playwright
           playwright install --with-deps chromium
 
-      - name: Visit first Streamlit app
+      - name: Wake FII-DII Application
         run: python keep_awake_tp_C.py
         env:
           APP_URL: "https://fii-dii.streamlit.app/"
 
-      - name: Visit second Streamlit app
+      - name: Wake FII-DII Data Science Application
         run: python keep_awake_tp_C.py
         env:
           APP_URL: "https://fii-dii-ds.streamlit.app/"
