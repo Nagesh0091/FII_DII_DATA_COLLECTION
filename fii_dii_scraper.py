@@ -1,17 +1,13 @@
 """
-5paisa FII/DII (Cash segment) Daily Scraper
---------------------------------------------
-Fetches the FII/DII Cash-segment table from:
-    https://www.5paisa.com/share-market-today/fii-dii-data
+5paisa FII/DII Cash Segment Daily Scraper
 
-and keeps fii_dii_cash_history.csv up to date:
-  * new trading days are added
-  * existing days are UPDATED if the site later shows different numbers
-  * rows that fail sanity checks are skipped and reported (exit code 1)
+Source: https://www.5paisa.com/share-market-today/fii-dii-data
 
-The page only shows the CURRENT month, so run it several times on the last
-days of a month (the workflow does this) - a day missed across a month
-rollover cannot be recovered.
+IMPORTANT SOURCE LIMITATION:
+The 5paisa page is understood to show the current month's data only.
+This scraper does not use another provider and cannot reconstruct a date
+after 5paisa removes that month from its page. It preserves all dates already
+saved in the CSV and updates rows only when 5paisa supplies that date again.
 """
 
 import csv
@@ -19,7 +15,9 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
@@ -31,14 +29,17 @@ LOG_FILE = os.path.join(BASE_DIR, "scraper.log")
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
 }
 
-DATE_RE = re.compile(r"^\d{2}-[A-Za-z]{3}-\d{4}$")  # e.g. 30-Jul-2026
-
+DATE_RE = re.compile(r"^\d{2}-[A-Za-z]{3}-\d{4}$")
 CSV_COLUMNS = [
     "Date",
     "FII_Gross_Purchase_Cr",
@@ -48,179 +49,251 @@ CSV_COLUMNS = [
     "DII_Gross_Sales_Cr",
     "DII_Net_Cr",
 ]
-
-NET_TOLERANCE = 0.15       # Cr; site rounds each figure to 1 decimal
-MAX_GROSS = 200000.0       # Cr; anything above this is surely a parsing error
+NET_TOLERANCE = 0.15
+MAX_GROSS = 200000.0
+REQUEST_ATTEMPTS = 3
+REQUEST_TIMEOUT = 40
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler(sys.stdout)],
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
 )
-log = logging.getLogger(__name__)
+log = logging.getLogger("fii_dii_scraper")
 
 
 def fetch_html() -> str:
-    last_err = None
-    for attempt in range(1, 4):
+    """Fetch the 5paisa page with retries and a fresh HTTP session."""
+    last_error: Optional[Exception] = None
+
+    for attempt in range(1, REQUEST_ATTEMPTS + 1):
         try:
-            resp = requests.get(URL, headers=HEADERS, timeout=30)
-            log.info("HTTP status: %s (attempt %d)", resp.status_code, attempt)
-            if resp.status_code != 200:
-                log.error("Non-200 response. First 500 chars:\n%s", resp.text[:500])
-            resp.raise_for_status()
-            return resp.text
-        except requests.RequestException as e:
-            last_err = e
-            log.warning("Fetch attempt %d failed: %s", attempt, e)
-    raise last_err
+            with requests.Session() as session:
+                response = session.get(
+                    URL,
+                    headers=HEADERS,
+                    timeout=REQUEST_TIMEOUT,
+                )
+            log.info("5paisa HTTP status: %s (attempt %d/%d)",
+                     response.status_code, attempt, REQUEST_ATTEMPTS)
+            response.raise_for_status()
+
+            if not response.text.strip():
+                raise RuntimeError("5paisa returned an empty HTML response.")
+
+            return response.text
+
+        except (requests.RequestException, RuntimeError) as exc:
+            last_error = exc
+            log.warning("Fetch attempt %d/%d failed: %s",
+                        attempt, REQUEST_ATTEMPTS, exc)
+            if attempt < REQUEST_ATTEMPTS:
+                time.sleep(5 * attempt)
+
+    raise RuntimeError(f"Could not fetch usable 5paisa HTML: {last_error}")
 
 
-def clean_number(text: str):
-    """Convert '3,623.50' -> 3623.50 ; '-1,864.00' -> -1864.00"""
-    text = text.strip().replace(",", "")
-    if text in ("", "-", "--", "NA"):
+def clean_number(value: str) -> Optional[float]:
+    """Parse values such as '3,623.50' or '-1,864.00'."""
+    value = value.strip().replace(",", "").replace("₹", "")
+    if value.upper() in {"", "-", "--", "NA", "N/A", "NULL"}:
         return None
     try:
-        return float(text)
+        return float(value)
     except ValueError:
         return None
 
 
-def validate_row(iso_date, nums):
-    """Return an error string if the row looks wrong, else None."""
+def validate_row(nums: List[float]) -> Optional[str]:
     fgp, fgs, fnet, dgp, dgs, dnet = nums
+
     if min(fgp, fgs, dgp, dgs) < 0:
         return "negative gross purchase/sales value"
     if max(fgp, fgs, dgp, dgs) > MAX_GROSS:
-        return "implausibly large gross value"
-    if abs(fgp - fgs - fnet) > NET_TOLERANCE:
-        return f"FII net {fnet} != purchase-sales {fgp - fgs:.1f}"
-    if abs(dgp - dgs - dnet) > NET_TOLERANCE:
-        return f"DII net {dnet} != purchase-sales {dgp - dgs:.1f}"
+        return "gross value exceeds sanity limit"
+    if abs((fgp - fgs) - fnet) > NET_TOLERANCE:
+        return f"FII net mismatch: expected {fgp - fgs:.2f}, got {fnet:.2f}"
+    if abs((dgp - dgs) - dnet) > NET_TOLERANCE:
+        return f"DII net mismatch: expected {dgp - dgs:.2f}, got {dnet:.2f}"
     return None
 
 
-def extract_cash_rows(html: str):
+def extract_cash_rows(html: str) -> Tuple[List[List[object]], int]:
     """
-    The page repeats each date 5 times (Cash, F&O-Index, F&O-Stock,
-    MF Equity/Debt, FII SEBI). The FIRST occurrence of each date in table
-    order is the Cash-segment row. Returns (rows, rejected_count).
+    Parse the first occurrence of each date in the first HTML table.
+    This preserves the existing assumption that the first occurrence is
+    the Cash-segment row on the 5paisa page.
     """
     soup = BeautifulSoup(html, "lxml")
     tables = soup.find_all("table")
+
     if not tables:
-        log.error("No <table> found. First 800 chars of HTML:\n%s", html[:800])
         raise RuntimeError(
-            "No <table> elements found - site layout changed or request was blocked."
+            "No HTML table found on 5paisa. The page may be blocked or its layout changed."
         )
 
-    results, seen, rejected = [], set(), 0
+    rows: List[List[object]] = []
+    seen_dates = set()
+    rejected = 0
+    dated_rows_seen = 0
 
     for tr in tables[0].find_all("tr"):
-        cells = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
-        if not cells or not DATE_RE.match(cells[0]):
-            continue  # header / "Month till date" rows
+        cells = [
+            cell.get_text(" ", strip=True)
+            for cell in tr.find_all(["td", "th"])
+        ]
+        if not cells or not DATE_RE.fullmatch(cells[0]):
+            continue
 
         date_text = cells[0]
-        if date_text in seen:
-            continue  # F&O / MF / SEBI row of a date already captured
-        seen.add(date_text)
+        if date_text in seen_dates:
+            continue
+        seen_dates.add(date_text)
+        dated_rows_seen += 1
 
         if len(cells) < 7:
-            log.warning("Row %s has %d columns, expected 7: %s", date_text, len(cells), cells)
+            log.warning("Rejected %s: expected at least 7 columns, got %d: %s",
+                        date_text, len(cells), cells)
             rejected += 1
             continue
 
-        nums = [clean_number(c) for c in cells[1:7]]
-        if any(n is None for n in nums):
-            log.warning("Could not parse numbers for %s: %s", date_text, cells[1:7])
+        numbers = [clean_number(value) for value in cells[1:7]]
+        if any(value is None for value in numbers):
+            log.warning("Rejected %s: unable to parse six numeric fields: %s",
+                        date_text, cells[1:7])
             rejected += 1
             continue
 
         try:
-            iso_date = datetime.strptime(date_text, "%d-%b-%Y").strftime("%Y-%m-%d")
+            iso_date = datetime.strptime(date_text, "%d-%b-%Y").date().isoformat()
         except ValueError:
-            log.warning("Could not parse date: %s", date_text)
+            log.warning("Rejected unrecognised date: %s", date_text)
             rejected += 1
             continue
 
-        problem = validate_row(iso_date, nums)
+        numeric_values = [float(value) for value in numbers]
+        problem = validate_row(numeric_values)
         if problem:
-            log.warning("REJECTED %s: %s | %s", iso_date, problem, cells[1:7])
+            log.warning("Rejected %s: %s | values=%s",
+                        iso_date, problem, numeric_values)
             rejected += 1
             continue
 
-        results.append([iso_date] + nums)
+        rows.append([iso_date] + numeric_values)
 
-    return results, rejected
+    if dated_rows_seen == 0:
+        raise RuntimeError(
+            "No dated rows found in the first 5paisa table. "
+            "The page may have changed, returned incomplete content, or not loaded its data."
+        )
+
+    return rows, rejected
 
 
-def load_existing():
-    """Return {date: [6 floats]} from the CSV (empty if no file)."""
-    data = {}
+def load_existing() -> Dict[str, List[float]]:
+    """Load the existing CSV without discarding historical records."""
+    data: Dict[str, List[float]] = {}
+
     if not os.path.exists(CSV_FILE):
         return data
-    with open(CSV_FILE, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            data[row["Date"]] = [float(row[c]) for c in CSV_COLUMNS[1:]]
+
+    with open(CSV_FILE, newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+
+        missing_columns = [column for column in CSV_COLUMNS if column not in (reader.fieldnames or [])]
+        if missing_columns:
+            raise RuntimeError(
+                "Existing CSV is missing required columns: " + ", ".join(missing_columns)
+            )
+
+        for line_number, row in enumerate(reader, start=2):
+            try:
+                day = datetime.strptime(row["Date"].strip(), "%Y-%m-%d").date().isoformat()
+                values = [float(row[column]) for column in CSV_COLUMNS[1:]]
+                data[day] = values
+            except (ValueError, TypeError, AttributeError) as exc:
+                log.warning("Skipping malformed existing CSV row %d: %s",
+                            line_number, exc)
+
     return data
 
 
-def save_all(data):
-    """Rewrite the CSV, sorted oldest-first."""
-    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+def save_all(data: Dict[str, List[float]]) -> None:
+    """Write the full merged history, oldest date first."""
+    temporary_file = CSV_FILE + ".tmp"
+
+    with open(temporary_file, "w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
         writer.writerow(CSV_COLUMNS)
-        for d in sorted(data):
-            writer.writerow([d] + data[d])
+        for day in sorted(data):
+            writer.writerow([day] + data[day])
+
+    os.replace(temporary_file, CSV_FILE)
 
 
-def merge_rows(rows):
+def merge_rows(rows: List[List[object]]) -> Tuple[int, int]:
     data = load_existing()
-    added, updated = [], []
-    for r in rows:
-        d, nums = r[0], r[1:]
-        if d not in data:
-            data[d] = nums
-            added.append(d)
-        elif any(abs(a - b) > 1e-9 for a, b in zip(data[d], nums)):
-            log.warning("UPDATED %s: old=%s new=%s", d, data[d], nums)
-            data[d] = nums
-            updated.append(d)
+    added = []
+    updated = []
+
+    for row in rows:
+        day = str(row[0])
+        values = [float(value) for value in row[1:]]
+
+        if day not in data:
+            data[day] = values
+            added.append(day)
+        elif any(abs(old - new) > 1e-9 for old, new in zip(data[day], values)):
+            log.info("Updating existing date %s: old=%s new=%s",
+                     day, data[day], values)
+            data[day] = values
+            updated.append(day)
 
     if added or updated:
         save_all(data)
-    if added:
-        log.info("Added %d new row(s): %s", len(added), sorted(added))
-    if updated:
-        log.info("Updated %d existing row(s): %s", len(updated), sorted(updated))
+
+    log.info("Merge result: %d added, %d updated, %d total dates.",
+             len(added), len(updated), len(data))
     if not added and not updated:
-        log.info("No new or changed dates. CSV is already up to date.")
+        log.info("CSV is already up to date.")
+
     return len(added), len(updated)
 
 
 def main() -> int:
-    log.info("Starting FII/DII cash-segment scrape...")
+    log.info("Starting 5paisa FII/DII cash-segment scrape.")
+    log.info("Source: %s", URL)
+
     try:
         html = fetch_html()
         rows, rejected = extract_cash_rows(html)
-        log.info("Parsed %d valid date rows (%d rejected).", len(rows), rejected)
-        if not rows and not rejected:
-            log.info("No dated rows in the current month's table yet. Normal in the "
-                     "first day or two of a month. Nothing to add - not an error.")
-            return 0
+
+        log.info("Parsed %d valid cash-segment date rows; rejected %d.",
+                 len(rows), rejected)
+
         if rows:
             merge_rows(rows)
+
         if rejected:
-            log.error("%d row(s) failed validation - the site layout may have changed.", rejected)
+            log.error(
+                "%d row(s) were rejected. Review scraper.log; "
+                "the source layout or source data may need attention.",
+                rejected,
+            )
             return 1
+
+        if not rows:
+            log.error("No valid rows were parsed from 5paisa.")
+            return 1
+
+        log.info("Scraper completed successfully.")
         return 0
-    except requests.RequestException as e:
-        log.error("Network/HTTP error while fetching page: %s", e)
-        return 1
-    except Exception as e:
-        log.exception("Unexpected error: %s", e)
+
+    except Exception as exc:
+        log.exception("Scraper failed: %s", exc)
         return 1
 
 
