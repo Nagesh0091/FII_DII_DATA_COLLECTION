@@ -1,10 +1,12 @@
 """
-Missing-day alarm.
+Missing trading-day validator for the 5paisa FII/DII CSV.
 
-Exits with code 1 (so GitHub emails you) if a recent weekday that is not in
-nse_holidays.txt has no row in fii_dii_cash_history.csv.
+Checks recent weekdays against fii_dii_cash_history.csv, excluding dates
+listed in nse_holidays.txt. Today is checked only from 19:00 IST onward.
 
-Looks back LOOKBACK_DAYS days. Today only counts after 19:00 IST.
+This script does not fetch data from another provider. If 5paisa has rolled
+over to a new month and no longer displays a missing previous-month date,
+the script reports that date; it cannot reconstruct the missing record.
 """
 
 import csv
@@ -15,56 +17,107 @@ from datetime import date, datetime, timedelta, timezone
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_FILE = os.path.join(BASE_DIR, "fii_dii_cash_history.csv")
 HOLIDAY_FILE = os.path.join(BASE_DIR, "nse_holidays.txt")
+
 LOOKBACK_DAYS = 10
 IST = timezone(timedelta(hours=5, minutes=30))
+TODAY_CHECK_HOUR = 19
 
 
 def read_holidays():
-    days = set()
-    if os.path.exists(HOLIDAY_FILE):
-        with open(HOLIDAY_FILE, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                try:
-                    days.add(date.fromisoformat(line.split()[0]))
-                except ValueError:
-                    print(f"WARNING: ignoring bad holiday line: {line}")
-    return days
+    holidays = set()
+
+    if not os.path.exists(HOLIDAY_FILE):
+        print("WARNING: nse_holidays.txt not found; no holidays will be excluded.")
+        return holidays
+
+    with open(HOLIDAY_FILE, encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                holidays.add(date.fromisoformat(line.split()[0]))
+            except ValueError:
+                print(f"WARNING: ignoring invalid holiday at line {line_number}: {line}")
+
+    return holidays
 
 
 def read_csv_dates():
     if not os.path.exists(CSV_FILE):
-        return set()
-    with open(CSV_FILE, newline="", encoding="utf-8") as f:
-        return {date.fromisoformat(r["Date"]) for r in csv.DictReader(f)}
+        raise FileNotFoundError(f"CSV file not found: {CSV_FILE}")
+
+    dates = set()
+    with open(CSV_FILE, newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+
+        if "Date" not in (reader.fieldnames or []):
+            raise ValueError("CSV does not contain the required 'Date' column.")
+
+        for line_number, row in enumerate(reader, start=2):
+            raw_date = (row.get("Date") or "").strip()
+            if not raw_date:
+                print(f"WARNING: blank Date in CSV line {line_number}; skipping.")
+                continue
+            try:
+                dates.add(date.fromisoformat(raw_date))
+            except ValueError:
+                print(f"WARNING: invalid date in CSV line {line_number}: {raw_date}")
+
+    return dates
 
 
 def main() -> int:
-    have = read_csv_dates()
-    if not have:
-        print("CSV is empty or missing - nothing to check.")
+    try:
+        have = read_csv_dates()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}")
         return 1
+
+    if not have:
+        print("ERROR: CSV contains no valid dates.")
+        return 1
+
     holidays = read_holidays()
     now = datetime.now(IST)
     today = now.date()
     start = max(today - timedelta(days=LOOKBACK_DAYS), min(have))
 
-    missing, d = [], start
-    while d <= today:
-        is_weekday = d.weekday() < 5
-        too_early = d == today and now.hour < 19
-        if is_weekday and d not in holidays and d not in have and not too_early:
-            missing.append(d)
-        d += timedelta(days=1)
+    missing = []
+    day = start
+
+    while day <= today:
+        is_weekday = day.weekday() < 5
+        is_holiday = day in holidays
+        today_not_due = day == today and now.hour < TODAY_CHECK_HOUR
+
+        if is_weekday and not is_holiday and day not in have and not today_not_due:
+            missing.append(day)
+
+        day += timedelta(days=1)
+
+    print(f"IST time: {now:%Y-%m-%d %H:%M:%S %Z}")
+    print(f"CSV latest date: {max(have).isoformat()}")
+    print(f"Validation window: {start.isoformat()} through {today.isoformat()}")
 
     if missing:
-        print("MISSING trading-day data for: " + ", ".join(x.isoformat() for x in missing))
-        print("If any of these were market holidays, add them to nse_holidays.txt.")
-        print("Month-end reminder: the page only shows the current month.")
+        print(
+            "MISSING expected weekday data: "
+            + ", ".join(day.isoformat() for day in missing)
+        )
+        print(
+            "These dates are weekdays absent from the CSV and are not listed "
+            "in nse_holidays.txt."
+        )
+        print(
+            "5paisa current-month limitation: if the page has rolled over, "
+            "this validator cannot recover the prior-month row. Check whether "
+            "the date was captured in an earlier run or whether 5paisa still "
+            "makes it available."
+        )
         return 1
-    print(f"OK - no missing weekdays in the last {LOOKBACK_DAYS} days (latest row: {max(have)}).")
+
+    print(f"OK: no missing weekdays in the last {LOOKBACK_DAYS} calendar days.")
     return 0
 
 
